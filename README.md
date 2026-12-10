@@ -1,0 +1,121 @@
+# 极速高刷 Astra Pro · 小米 15 Pro (`haotian`) 适配版
+
+![Version](https://img.shields.io/badge/version-v1.0-blue)
+![Device](https://img.shields.io/badge/device-Xiaomi%2015%20Pro%20(haotian)-orange)
+![Root](https://img.shields.io/badge/root-KernelSU%20%7C%20Magisk%20%7C%20APatch-green)
+![License](https://img.shields.io/badge/license-GPLv3-lightgrey)
+
+专为 **小米 15 Pro (`haotian` / HyperOS 4)** 打造的独立伴生式超频切频引擎与 KernelSU WebUI（纯 Astra 接管模式）。  
+需配合已刷入的超频内核模块（推荐搭配 [haotian_display](https://github.com/INDEX1080/haotian_display)）或超频 DTBO 使用。
+
+- **模块 ID**: `haotian_astra`
+- **当前版本**: `v1.0` (`versionCode: 100`)
+- **适配署名**: `GitHub:MoChara`
+- **上游参考**: `Astra_MaxRefresh_Pro 6.1`（GNU GPLv3，详见 [LICENSE](LICENSE)）
+
+---
+
+## 核心特性（相对原版 Astra 6.1 的 6 项深度适配）
+
+### 1. HyperOS 4 `{normal}` 档位精确过滤
+- 小米 15 Pro 的 `dumpsys SurfaceFlinger` 每个分辨率暴露 11 个模式（含 `60@10idle` / `60@1idle` / `60@127test` / `120@30auto` 等 LTPO 子模式），原版扫描会重复抓取。
+- [common.sh](module/common.sh) 严格匹配 `^\s*\{id=..., hwcId=.*\{normal\}` 并按 `id` 去重，每次开机实时重新扫描当前 SurfaceFlinger 模式（避免超频 KO 未加载或恢复启动时残留旧档位 ID），干净提取双分辨率 12 档：
+  - `1440×3200` 与 `1080×2400` 各提供 **`60 / 90 / 120(基准) / 132(1级) / 144(2级) / 165(3级)`**。
+
+### 2. HyperOS 4 `SF 1035 + SF 31117` 组合控频
+- 移除原版仅对 OPLUS 生效的 `persist.oplus.display.*`，改用 HyperOS 原生 `SurfaceFlinger 31117` 锁定超频档（防止 110ms 静态 LTPO 掉回 60Hz，同时保留高通 DPU Idle PC 省电），配合 `SurfaceFlinger 1035` 精确切换档位与分辨率。
+- **永不拉高系统刷新率上限超过 120Hz**：将 `system/{peak_refresh_rate,user_refresh_rate}` 与 `secure/{miui_refresh_rate,user_refresh_rate}` 同步限制在 `<=120Hz`，根治解锁 `31117(0)` 时 `MiSurfaceFlingerImpl::mUnsetFps` 反跳回 144/165Hz 的问题。
+- 支持 **4 种 LTPO 策略**，可在 WebUI「设置」页热切换（无需重刷）：
+
+| 策略 | 名称 | 行为说明 |
+| :--- | :--- | :--- |
+| `compat` | **分档（默认推荐）** | `<=120Hz` 保留 HyperOS 原生 LTPO 并限制 `peak_refresh_rate` 上限；`>120Hz` 启用 `31117` 锁定 |
+| `disable` | **全锁** | 所有选定档位全部启用 `31117` 锁定，彻底禁止 LTPO 动态降频 |
+| `hb` | **仅高频** | `<=132Hz` 保留原生 LTPO，`144/165Hz`（`>1.5Gbps` 高频段）启用 `31117` 锁定 |
+| `keep` | **保留** | 安全降频后释放 `31117/1035` 并恢复 `orig.conf` 系统刷新率设置 |
+
+### 3. CSOT M9 闭环硬件安全阶梯升降频 & AOD/Doze 护栏
+- 实现于 [haotian_astra_d.c](daemon/haotian_astra_d.c)，通过 **闭环 `hw_vsync_info` 实测校验 + 主动推帧 (`SF 1004+1005`) 静默沉降**，解决静态阅读界面下 `msm_drm` `dyn_bit_clk_pending` 延迟提交导致 PLL 未切换至 `1414.6M/1286M` 就跳进 `60@auto` 花屏的底层问题。
+- **升频阶梯**：`120 (基准) → 132 → 144 → 165`
+- **降频阶梯**：`165 → 144 → 132 (~132.6Hz) → 120 (~120.5Hz) → 60/90@normal (31117 锁定 6d 01 实测 ~60.3Hz) → 解锁进入原生 LTPO`
+- **跨分辨率切换**：强制先安全降至 `120Hz` 再经 `1035` 切换分辨率，随后逐级爬升。
+- **全屏 AOD / Doze 原生 `60Hz (1286M)` 安全护栏**：实时读取 `disp_param` 中的 `layer_has_aod[39]` 与内核 `MI_DISP_EVENT_POWER`，在进入全屏 AOD 图层或 `Doze` 前阶梯降至原生 `60Hz` 并锁定 `SF 31117=60`，既防止超频时脉进入 `LP1/LP2` 导致全屏 AOD 花屏，也阻断 `Doze` 误跳 `165Hz` 引发的解锁花屏；进入 `Doze` 后零轮询休眠，亮屏自动恢复目标档位与触控采样率。
+
+### 4. 原生 C 零轮询内核事件引擎
+- 监听 `/dev/mi_display/disp_feature`（`DISP_EVENT_POWER` + `DISP_EVENT_FPS`）与 `/data/adb/haotian_astra` 目录 `inotify`。
+- **息屏/AOD** 或 **未启用单应用规则**：`poll(timeout = -1)` 无限休眠，**0.00% CPU、0 次/秒唤醒**；WebUI 切档通过 `inotify` 在 `<5ms` 内即时生效。
+- **亮屏且存在单应用规则**：基于 `CLOCK_MONOTONIC` 单调截止时间（`next_app_check_ms`）按设定间隔（1–10 秒，默认 2 秒）查询 `mFocusedApp=`，彻底免疫 `compat` 模式下 LTPO 频繁触发 `MI_DISP_EVENT_FPS` 导致的计时器饿死。
+
+### 5. Synaptics TCM2 触控采样率直控联动
+- 通过 `/dev/xiaomi-touch` 原生 ioctl（`mode=1011`）联动触控报点率，支持 WebUI「设置」页即时切换：
+
+| 模式 | 行为说明 |
+| :--- | :--- |
+| `auto`（默认） | `<=144Hz → 240Hz`，`>=165Hz → 300Hz` |
+| `240` / `300` | 全局锁定 240Hz 或 300Hz |
+| `stock` | 跟随系统默认策略 |
+
+### 6. 与 `haotian_display_oc` 无缝共存
+- 与 [haotian_display](https://github.com/INDEX1080/haotian_display) 同时安装时，`haotian_astra_d` 启动后自动向 `haotian_ltpo_tierd` 发送 `SIGTERM` 平滑接管 `1035/31117` 与触控控制权，避免双守护进程冲突；卸载本模块不影响 `haotian_display_oc` 正常使用。
+
+---
+
+## 快速安装
+
+1. 确保设备已刷入超频内核模块（如 [haotian_display](https://github.com/INDEX1080/haotian_display/releases)）或超频 DTBO。
+2. 前往 [Releases](https://github.com/INDEX1080/haotian_astra/releases) 下载 `haotian_astra_v1.0.zip`。
+3. 在 **KernelSU / Magisk / APatch** 管理器中刷入模块（刷入过程中支持通过音量键选择默认 LTPO 模式），重启生效。
+4. 在 KernelSU 管理器中点击模块 WebUI 即可进入 4 页可视化控制台（首页 / 档位 / 应用 / 设置）。
+
+---
+
+## 常用 CLI 命令
+
+```bash
+# 查看当前扫描到的 {normal} 档位
+su -c 'sh /data/adb/modules/haotian_astra/astra.sh scan'
+
+# 查看后台引擎状态与上下文切换（验证零轮询）
+su -c 'sh /data/adb/modules/haotian_astra/astra.sh status'
+```
+
+---
+
+## 从源码构建
+
+在 ARM64 Android 环境（如 Termux，需安装 `clang` 与 `python3`）执行：
+
+```bash
+bash ./build.sh
+# 构建产物输出至 dist/haotian_astra_v1.0.zip
+```
+
+---
+
+## 目录结构
+
+```text
+haotian_astra/
+├── README.md
+├── LICENSE                       # GNU GPLv3
+├── build.sh                      # 编译 ARM64 haotian_astra_d 并打包模块 zip
+├── daemon/
+│   └── haotian_astra_d.c         # 零轮询原生 C 阶梯切频引擎
+├── module/
+│   ├── META-INF/com/google/android/
+│   ├── module.prop
+│   ├── customize.sh              # 刷入检测 + 音量键选择默认 LTPO 模式
+│   ├── post-fs-data.sh
+│   ├── service.sh
+│   ├── common.sh                 # HyperOS {normal} 档位扫描与设置备份恢复
+│   ├── astra.sh                  # CLI 工具 (scan / apps / reload / reset / status)
+│   └── uninstall.sh              # 安全阶梯降频 -> 释放 31117/1035 -> 恢复 orig.conf
+└── webroot/                      # 4 页 KernelSU WebUI（首页 / 档位 / 应用 / 设置）
+```
+
+---
+
+## 致谢与协议
+
+- 上游项目：`Astra_MaxRefresh_Pro 6.1`
+- 开源协议：本项目遵循 [GNU General Public License v3.0](LICENSE)。

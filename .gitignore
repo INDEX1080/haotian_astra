@@ -1,0 +1,6 @@
+build/
+dist/
+v1.zip
+__pycache__/
+*.pyc
+.DS_Store
