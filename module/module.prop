@@ -4,3 +4,4 @@ version=v1.0
 versionCode=100
 author=GitHub:MoChara (基于 Astra 6.1 适配)
 description=小米15 Pro (haotian / HyperOS 4) 专属阶梯超频切频引擎与 WebUI（零轮询事件驱动、SF 1035+31117 分档 LTPO、132/120 安全降频阶梯、单应用规则、240/300Hz 触控联动；需配合超频 KO 或 DTBO）
+updateJson=https://raw.githubusercontent.com/INDEX1080/haotian_astra/main/update.json
