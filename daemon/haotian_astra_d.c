@@ -49,7 +49,6 @@
 #define HW_VSYNC_PATH      "/sys/class/mi_display/disp-DSI-0/hw_vsync_info"
 #define BRIGHTNESS_PATH    "/sys/class/mi_display/disp-DSI-0/brightness_clone"
 #define DOZE_BRIGHT_PATH   "/sys/class/mi_display/disp-DSI-0/doze_brightness"
-#define DISP_PARAM_PATH    "/sys/class/mi_display/disp-DSI-0/disp_param"
 #define MI_DISP_DEV        "/dev/mi_display/disp_feature"
 #define XIAOMI_TOUCH_DEV   "/dev/xiaomi-touch"
 
@@ -152,6 +151,7 @@ static int  g_last_error        = 0;
 static int  g_screen_on         = 1;
 static int  g_last_power_val    = -1;
 static int  g_in_aod_layer      = 0;
+static int64_t g_aod_pending_since_ms = 0;
 static int  g_pending_power     = 0;
 static int  g_pending_power_val = -1;
 static char g_cur_app[160]      = "";
@@ -621,28 +621,6 @@ static int is_screen_awake(int ev_power_val) {
     return 1;
 }
 
-/* Read Xiaomi 15 Pro disp_param layer_has_aod[39] (0 or 1).
- * Must open/read/close fresh every time (sysfs disp_param caches per-open buffer on pread!).
- * HyperOS Fullscreen AOD sets layer_has_aod=1 immediately on power-button screen-off
- * (~7-8s BEFORE Power mode transitions to Doze/DSI_CMD_SET_LP1) and clears it to 0
- * within ~50-130ms of waking to Lockscreen (Power mode On). */
-static int is_aod_layer_active(void) {
-    int fd = open(DISP_PARAM_PATH, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    char buf[4096];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = '\0';
-    const char *p = strstr(buf, "layer_has_aod[");
-    if (!p) return 0;
-    p = strchr(p, ':');
-    if (!p) return 0;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    return (*p == '1') ? 1 : 0;
-}
-
 /* ---------------- Config & Rate Table Loading ---------------- */
 
 static const rate_t *find_rate_by_id(int id) {
@@ -865,24 +843,52 @@ static int extract_pkg_from_token(const char *line, char *out, size_t sz) {
     return 1;
 }
 
-static void query_foreground_app(char *out, size_t sz) {
-    out[0] = '\0';
+/* Parse BOTH foreground app package AND WindowManager mAwake state in a single
+ * `dumpsys window displays` call (zero extra fork!).
+ * - mAwake=true  : Screen is awake (Desktop, Apps, OR lit Lockscreen — lockscreen untouched!)
+ * - mAwake=false : Device entered sleep / Fullscreen AOD dim-down (~6-8s BEFORE Doze/LP1!) */
+static void query_window_state(char *out_pkg, size_t sz, int *out_awake) {
+    if (out_pkg && sz > 0) out_pkg[0] = '\0';
+    if (out_awake) *out_awake = -1;
     FILE *fp = popen("/system/bin/dumpsys window displays 2>/dev/null", "r");
     if (!fp) return;
     char line[512];
     char fallback[160] = "";
+    int got_focus = (out_pkg == NULL || sz == 0);
+    int got_awake = (out_awake == NULL);
     while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, "mFocusedApp=")) {
-            if (extract_pkg_from_token(line, out, sz)) break;
-        } else if (!fallback[0] && strstr(line, "mCurrentFocus=")) {
-            extract_pkg_from_token(line, fallback, sizeof(fallback));
+        if (!got_focus) {
+            if (strstr(line, "mFocusedApp=")) {
+                if (extract_pkg_from_token(line, out_pkg, sz)) got_focus = 1;
+            } else if (!fallback[0] && strstr(line, "mCurrentFocus=")) {
+                extract_pkg_from_token(line, fallback, sizeof(fallback));
+            }
         }
+        if (!got_awake) {
+            const char *aw = strstr(line, "mAwake=");
+            if (aw) {
+                if (strncmp(aw + 7, "true", 4) == 0) *out_awake = 1;
+                else if (strncmp(aw + 7, "false", 5) == 0) *out_awake = 0;
+                got_awake = 1;
+            }
+        }
+        if (got_focus && got_awake) break;
     }
     pclose(fp);
-    if (!out[0] && fallback[0]) {
-        strncpy(out, fallback, sz - 1);
-        out[sz - 1] = '\0';
+    if (out_pkg && sz > 0 && !out_pkg[0] && fallback[0]) {
+        strncpy(out_pkg, fallback, sz - 1);
+        out_pkg[sz - 1] = '\0';
     }
+}
+
+static void query_foreground_app(char *out, size_t sz) {
+    query_window_state(out, sz, NULL);
+}
+
+static int is_aod_sleep_active(void) {
+    int awake = -1;
+    query_window_state(NULL, 0, &awake);
+    return (awake == 0) ? 1 : 0;
 }
 
 /* ---------------- Stepped Switching Core ---------------- */
@@ -1055,8 +1061,11 @@ static void safe_release_to_system(void) {
  *   2. HyperOS jumping to mDefaultModeId (165Hz @ 1768.25M) inside Doze when SF 31117 == 0,
  *      which otherwise wakes out of LP2 at 165Hz and slams 165@normal -> 120@auto on unlock.
  * Steps cleanly from >120Hz down to 120Hz -> 60Hz (stock 1286 Mbps LB) and holds SF 31117=60
- * ONLY during Fullscreen AOD / Doze (NEVER touches peak_refresh_rate=120 or lockscreen!). */
-static void enter_aod_safe_mode(const char *reason) {
+ * ONLY during Fullscreen AOD / Doze (NEVER touches peak_refresh_rate=120 or lockscreen!).
+ * - fast_doze == 0 (pre-Doze Fullscreen AOD, after 900ms fade-out settle): uses full quiet
+ *   wait_hw_fps_settle() gaps (260ms at 132Hz, 240ms at 120Hz) identical to apply_target_mode().
+ * - fast_doze == 1 (urgent fallback if kernel Doze/Off arrived first): compact 100ms gaps. */
+static void enter_aod_safe_mode(const char *reason, int fast_doze) {
     if (strcmp(g_conf.ltpo_mode, "keep") == 0) return;
 
     int dyn_fps = read_sysfs_int(&g_fd_dyn_fps, DYN_FPS_PATH);
@@ -1069,25 +1078,41 @@ static void enter_aod_safe_mode(const char *reason) {
     /* Safe stepped descent from HB (>1.5Gbps) -> LB (1286M) before landing at 60Hz */
     if (cur_fps > 144 || g_lock_fps > 144) {
         sf_call_31117(144);
-        sf_kick_frame();
-        usleep(40000);
+        if (fast_doze) {
+            sf_kick_frame();
+            usleep(60000);
+        } else {
+            wait_hw_fps_settle(144, 140, 20);
+        }
     }
     if (cur_fps > 132 || g_lock_fps > 132) {
         sf_call_31117(132);
-        sf_kick_frame();
-        usleep(60000);
+        if (fast_doze) {
+            sf_kick_frame();
+            usleep(100000);
+        } else {
+            wait_hw_fps_settle(132, 260, 40);
+        }
     }
     if (cur_fps > 120 || g_lock_fps > 120) {
         sf_call_31117(120);
-        sf_kick_frame();
-        usleep(60000);
+        if (fast_doze) {
+            sf_kick_frame();
+            usleep(100000);
+        } else {
+            wait_hw_fps_settle(120, 240, 40);
+        }
     }
 
     sf_call_1035(-1);
     sf_call_31117(60);
-    sf_kick_frame();
+    if (fast_doze) {
+        sf_kick_frame();
+        usleep(30000);
+    } else {
+        wait_hw_fps_settle(60, 120, 20);
+    }
     g_cur_id = -1;
-    usleep(30000);
     drain_disp_events(NULL, NULL, NULL);
     write_state();
 
@@ -1284,17 +1309,21 @@ static void apply_target_mode(int target_id, int force_wake) {
             }
         }
 
-        /* Kick-quiet-kick settle between rungs (lets DPU Idle PC cycle phy_enable HB->LB cleanly) */
+        /* Kick-quiet-kick settle between rungs (lets DPU Idle PC & ULPS settle cleanly) */
         if (!is_last && !res_changed) {
             const rate_t *next = steps[i + 1];
             if (prev_fps > 132 && s->fps == 132 && next->fps <= 120) {
-                wait_hw_fps_settle(132, 260, 40); /* Critical HB(1544M) -> LB(1414.6M) phy_enable cycle */
+                wait_hw_fps_settle(132, 260, 40); /* Critical HB(1544M) -> LB(1414.6M) settle */
             } else if (prev_fps >= 132 && s->fps == 120 && next->fps < 120) {
                 wait_hw_fps_settle(120, 240, 40); /* Separate 1414.6M->1286M from 6d 00->6d 01 */
             } else if (prev_fps > s->fps) {
                 wait_hw_fps_settle(s->fps, 140, 20);
+            } else if (s->fps > prev_fps && s->fps == 132 && next->fps > 132) {
+                wait_hw_fps_settle(132, 200, 30); /* Separate 1286M->1414.6M from LB->HB 1544M */
+            } else if (s->fps > prev_fps && s->fps == 120 && next->fps >= 132) {
+                wait_hw_fps_settle(120, 180, 30); /* Separate 6d 01->6d 00 from 1286M->1414.6M */
             } else if (s->fps > prev_fps && s->fps <= 144) {
-                wait_hw_fps_settle(s->fps, 120, 20);
+                wait_hw_fps_settle(s->fps, 140, 20);
             } else {
                 wait_hw_fps_settle(s->fps, 100, 20);
             }
@@ -1436,7 +1465,7 @@ int main(int argc, char **argv) {
 
     g_screen_on = is_screen_awake(-1);
     g_last_power_val = g_screen_on ? 0 : 1;
-    g_in_aod_layer = g_screen_on ? is_aod_layer_active() : 0;
+    g_in_aod_layer = g_screen_on ? is_aod_sleep_active() : 0;
 
     char start_msg[256];
     snprintf(start_msg, sizeof(start_msg),
@@ -1451,13 +1480,14 @@ int main(int argc, char **argv) {
         }
         apply_target_mode(resolve_desired_target_id(), 0);
     } else {
-        enter_aod_safe_mode(g_screen_on ? "全屏 AOD" : "息屏/Doze");
+        enter_aod_safe_mode(g_screen_on ? "全屏 AOD" : "息屏/Doze", g_screen_on ? 0 : 1);
         write_state();
     }
 
     int64_t boot_handoff_deadline = now_ms() + 15000;
     int did_second_handoff = 0;
     int64_t next_app_check_ms = now_ms() + (int64_t)g_conf.app_interval * 1000LL;
+    int64_t last_aod_wake_chk_ms = 0;
 
     while (!g_stop) {
         if (g_reload) {
@@ -1491,8 +1521,8 @@ int main(int argc, char **argv) {
         }
 
         /* Zero-poll when screen is OFF/Doze or no per-app rules are active!
-         * When active, sleep strictly until next_app_check_ms so frequent MI_DISP_EVENT_FPS
-         * bursts in compat LTPO mode can never starve or reset the per-app polling timer. */
+         * When active, sleep strictly until next_app_check_ms (or AOD fade-out debounce deadline)
+         * so frequent MI_DISP_EVENT_FPS bursts can never starve or reset timers. */
         int want_app_poll = (g_screen_on && g_conf.app_switch && g_nrules > 0 &&
                              strcmp(g_conf.ltpo_mode, "keep") != 0);
         int timeout_ms = -1;
@@ -1501,6 +1531,11 @@ int main(int argc, char **argv) {
             if (rem < 0) rem = 0;
             if (rem > 60000) rem = 60000;
             timeout_ms = (int)rem;
+        }
+        if (g_screen_on && !g_in_aod_layer && g_aod_pending_since_ms > 0) {
+            int64_t rem = (g_aod_pending_since_ms + 900LL) - now_ms();
+            if (rem < 0) rem = 0;
+            if (timeout_ms < 0 || rem < timeout_ms) timeout_ms = (int)rem;
         }
         if (!did_second_handoff) {
             int64_t rem = boot_handoff_deadline - now_ms();
@@ -1547,19 +1582,23 @@ int main(int argc, char **argv) {
                     }
                 }
                 if (now_on && !g_screen_on) {
-                    /* Screen OFF/Doze -> ON: wait panel settle & layer_has_aod clear, then restore target */
+                    /* Screen OFF/Doze -> ON: wait wake backlight-ramp settle & verify mAwake=true */
                     g_screen_on = 1;
+                    g_aod_pending_since_ms = 0;
                     g_drift_retries = 0;
-                    usleep(120000);
-                    int aod = is_aod_layer_active();
-                    if (aod) {
-                        usleep(80000);
-                        aod = is_aod_layer_active();
+                    usleep(260000);
+                    char fg[160] = "";
+                    int awake = -1;
+                    query_window_state((g_conf.app_switch && g_nrules > 0) ? fg : NULL, sizeof(fg), &awake);
+                    if (awake == 0) {
+                        usleep(100000);
+                        query_window_state((g_conf.app_switch && g_nrules > 0) ? fg : NULL, sizeof(fg), &awake);
                     }
-                    g_in_aod_layer = aod;
+                    g_in_aod_layer = (awake == 0) ? 1 : 0;
                     if (!g_in_aod_layer) {
-                        if (g_conf.app_switch && g_nrules > 0) {
-                            query_foreground_app(g_cur_app, sizeof(g_cur_app));
+                        if (fg[0]) {
+                            strncpy(g_cur_app, fg, sizeof(g_cur_app) - 1);
+                            g_cur_app[sizeof(g_cur_app) - 1] = '\0';
                         }
                         int want = resolve_desired_target_id();
                         if (want >= 0 || g_lock_fps != 0) {
@@ -1574,18 +1613,25 @@ int main(int argc, char **argv) {
                      * to prevent LP1/LP2 OC corruption AND HyperOS Doze jumping to 165Hz! */
                     g_screen_on = 0;
                     g_in_aod_layer = 0;
-                    enter_aod_safe_mode("息屏/Doze");
+                    g_aod_pending_since_ms = 0;
+                    enter_aod_safe_mode("息屏/Doze", 1);
                 }
             } else if (ev_fps > 0) {
                 /* Self-heal g_screen_on only if last kernel power event was ON (never during Doze/AOD) */
                 if (!g_screen_on && g_last_power_val <= 0 && is_screen_awake(-1)) {
-                    int aod = is_aod_layer_active();
+                    char fg[160] = "";
+                    int awake = -1;
+                    query_window_state((g_conf.app_switch && g_nrules > 0) ? fg : NULL, sizeof(fg), &awake);
+                    int aod = (awake == 0) ? 1 : 0;
                     g_screen_on = 1;
                     g_in_aod_layer = aod;
+                    g_aod_pending_since_ms = 0;
                     g_drift_retries = 0;
                     if (!aod) {
-                        if (g_conf.app_switch && g_nrules > 0) {
-                            query_foreground_app(g_cur_app, sizeof(g_cur_app));
+                        usleep(260000);
+                        if (fg[0]) {
+                            strncpy(g_cur_app, fg, sizeof(g_cur_app) - 1);
+                            g_cur_app[sizeof(g_cur_app) - 1] = '\0';
                         }
                         int want = resolve_desired_target_id();
                         if (want >= 0 || g_lock_fps != 0) {
@@ -1594,20 +1640,30 @@ int main(int argc, char **argv) {
                     }
                     next_app_check_ms = now_ms() + (int64_t)g_conf.app_interval * 1000LL;
                 } else if (g_screen_on && g_in_aod_layer) {
-                    /* Woke out of Fullscreen AOD dim-down before Doze: restore target immediately */
-                    if (!is_aod_layer_active()) {
-                        g_in_aod_layer = 0;
-                        g_drift_retries = 0;
-                        if (g_conf.app_switch && g_nrules > 0) {
-                            query_foreground_app(g_cur_app, sizeof(g_cur_app));
+                    /* Woke out of Fullscreen AOD dim-down before Doze: wait wake ramp settle then restore */
+                    int64_t tnow = now_ms();
+                    if ((tnow - last_aod_wake_chk_ms) >= 350) {
+                        last_aod_wake_chk_ms = tnow;
+                        char fg[160] = "";
+                        int awake = -1;
+                        query_window_state((g_conf.app_switch && g_nrules > 0) ? fg : NULL, sizeof(fg), &awake);
+                        if (awake != 0) {
+                            g_in_aod_layer = 0;
+                            g_aod_pending_since_ms = 0;
+                            g_drift_retries = 0;
+                            usleep(260000);
+                            if (fg[0]) {
+                                strncpy(g_cur_app, fg, sizeof(g_cur_app) - 1);
+                                g_cur_app[sizeof(g_cur_app) - 1] = '\0';
+                            }
+                            int want = resolve_desired_target_id();
+                            if (want >= 0 || g_lock_fps != 0) {
+                                apply_target_mode(want, 1);
+                            } else {
+                                sync_touch_rate(120, 1);
+                            }
+                            next_app_check_ms = now_ms() + (int64_t)g_conf.app_interval * 1000LL;
                         }
-                        int want = resolve_desired_target_id();
-                        if (want >= 0 || g_lock_fps != 0) {
-                            apply_target_mode(want, 1);
-                        } else {
-                            sync_touch_rate(120, 1);
-                        }
-                        next_app_check_ms = now_ms() + (int64_t)g_conf.app_interval * 1000LL;
                     }
                 } else if (g_screen_on && !g_in_aod_layer && g_target_id >= 0 &&
                            strcmp(g_conf.ltpo_mode, "keep") != 0) {
@@ -1618,12 +1674,14 @@ int main(int argc, char **argv) {
                         int drifted = locked ? (ev_fps != tgt->fps) : (ev_fps > tgt->fps);
                         if (!drifted) {
                             g_drift_retries = 0;
-                        } else if (is_aod_layer_active()) {
-                            /* Fullscreen AOD layer activated: lock stock 60Hz (1286M) instead of fighting it */
-                            g_in_aod_layer = 1;
-                            enter_aod_safe_mode("全屏 AOD");
                         } else if ((tnow - g_last_drift_fix_ms) >= 1500) {
-                            if (g_drift_retries < 3) {
+                            if (is_aod_sleep_active()) {
+                                /* Device entered Fullscreen AOD fade-out (mAwake=false):
+                                 * start 900ms fade-out debounce instead of fighting or rushing! */
+                                if (g_aod_pending_since_ms == 0) {
+                                    g_aod_pending_since_ms = tnow;
+                                }
+                            } else if (g_aod_pending_since_ms == 0 && g_drift_retries < 3) {
                                 g_drift_retries++;
                                 g_last_drift_fix_ms = tnow;
                                 if (locked) {
@@ -1636,7 +1694,7 @@ int main(int argc, char **argv) {
                                     usleep(30000);
                                     drain_disp_events(NULL, NULL, NULL);
                                 }
-                            } else if (g_drift_retries == 3) {
+                            } else if (g_aod_pending_since_ms == 0 && g_drift_retries == 3) {
                                 g_drift_retries++;
                                 char dmsg[220];
                                 snprintf(dmsg, sizeof(dmsg),
@@ -1650,20 +1708,45 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Periodic foreground app & Fullscreen AOD layer check on monotonic deadline */
+        /* Confirm deferred Fullscreen AOD descent after 900ms fade-out & backlight-ramp settle
+         * (still 3-5s BEFORE Doze/LP1, and completely skips thrashing on quick accidental lock/wake!) */
+        if (g_screen_on && !g_in_aod_layer && g_aod_pending_since_ms > 0 &&
+            now_ms() >= (g_aod_pending_since_ms + 900LL)) {
+            g_aod_pending_since_ms = 0;
+            if (is_aod_sleep_active()) {
+                g_in_aod_layer = 1;
+                enter_aod_safe_mode("全屏 AOD", 0);
+            }
+            next_app_check_ms = now_ms() + (int64_t)g_conf.app_interval * 1000LL;
+        }
+
+        /* Periodic foreground app & WindowManager mAwake check on monotonic deadline (single dumpsys call!) */
         if (g_screen_on && g_conf.app_switch && g_nrules > 0 &&
             strcmp(g_conf.ltpo_mode, "keep") != 0 &&
             now_ms() >= next_app_check_ms) {
-            int aod_now = is_aod_layer_active();
+            char fg[160] = "";
+            int awake = -1;
+            query_window_state(fg, sizeof(fg), &awake);
+            int aod_now = (awake == 0) ? 1 : 0;
             if (aod_now && !g_in_aod_layer) {
-                /* Fullscreen AOD started (~7-8s before Doze/LP1): descend to stock 60Hz (1286M, 31117=60)
-                 * well before DSI_CMD_SET_LP1 runs so AOD never corrupts and Doze never jumps to 165Hz! */
-                g_in_aod_layer = 1;
-                enter_aod_safe_mode("全屏 AOD");
+                /* Wait 900ms for the ~600ms AOD fade-out + backlight ramp to finish cleanly before stepping
+                 * down to 60Hz (still 3-5s before kernel Doze/LP1). */
+                if (g_aod_pending_since_ms == 0) {
+                    g_aod_pending_since_ms = now_ms();
+                } else if (now_ms() >= (g_aod_pending_since_ms + 900LL)) {
+                    g_aod_pending_since_ms = 0;
+                    g_in_aod_layer = 1;
+                    enter_aod_safe_mode("全屏 AOD", 0);
+                }
             } else if (!aod_now && g_in_aod_layer) {
                 g_in_aod_layer = 0;
+                g_aod_pending_since_ms = 0;
                 g_drift_retries = 0;
-                query_foreground_app(g_cur_app, sizeof(g_cur_app));
+                usleep(260000); /* Let lockscreen wake backlight ramp finish before climbing to OC */
+                if (fg[0]) {
+                    strncpy(g_cur_app, fg, sizeof(g_cur_app) - 1);
+                    g_cur_app[sizeof(g_cur_app) - 1] = '\0';
+                }
                 int want = resolve_desired_target_id();
                 if (want >= 0 || g_lock_fps != 0) {
                     apply_target_mode(want, 1);
@@ -1671,8 +1754,7 @@ int main(int argc, char **argv) {
                     sync_touch_rate(120, 1);
                 }
             } else if (!aod_now) {
-                char fg[160];
-                query_foreground_app(fg, sizeof(fg));
+                g_aod_pending_since_ms = 0;
                 if (fg[0] && strcmp(fg, g_cur_app) != 0) {
                     strncpy(g_cur_app, fg, sizeof(g_cur_app) - 1);
                     g_cur_app[sizeof(g_cur_app) - 1] = '\0';
