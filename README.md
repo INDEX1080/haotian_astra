@@ -1,6 +1,6 @@
 # 极速高刷 Astra Pro · 小米 15 Pro (`haotian`) 适配版
 
-![Version](https://img.shields.io/badge/version-v1.0-blue)
+![Version](https://img.shields.io/badge/version-v1.1-blue)
 ![Device](https://img.shields.io/badge/device-Xiaomi%2015%20Pro%20(haotian)-orange)
 ![Root](https://img.shields.io/badge/root-KernelSU%20%7C%20Magisk%20%7C%20APatch-green)
 ![License](https://img.shields.io/badge/license-GPLv3-lightgrey)
@@ -9,7 +9,7 @@
 需配合已刷入的超频内核模块（推荐搭配 [haotian_display](https://github.com/INDEX1080/haotian_display)）或超频 DTBO 使用。
 
 - **模块 ID**: `haotian_astra`
-- **当前版本**: `v1.0` (`versionCode: 100`)
+- **当前版本**: `v1.1` (`versionCode: 110`)
 - **适配署名**: `GitHub:MoChara`
 - **上游参考**: `Astra_MaxRefresh_Pro 6.1`（GNU GPLv3，详见 [LICENSE](LICENSE)）
 
@@ -63,7 +63,7 @@
 ## 快速安装
 
 1. 确保设备已刷入超频内核模块（如 [haotian_display](https://github.com/INDEX1080/haotian_display/releases)）或超频 DTBO。
-2. 前往 [Releases](https://github.com/INDEX1080/haotian_astra/releases) 下载 `haotian_astra_v1.0.zip`。
+2. 前往 [Releases](https://github.com/INDEX1080/haotian_astra/releases) 下载 `haotian_astra_v1.1.zip`。
 3. 在 **KernelSU / Magisk / APatch** 管理器中刷入模块（刷入过程中支持通过音量键选择默认 LTPO 模式），重启生效。
 4. 在 KernelSU 管理器中点击模块 WebUI 即可进入 4 页可视化控制台（首页 / 档位 / 应用 / 设置）。
 
@@ -87,7 +87,7 @@ su -c 'sh /data/adb/modules/haotian_astra/astra.sh status'
 
 ```bash
 bash ./build.sh
-# 构建产物输出至 dist/haotian_astra_v1.0.zip
+# 构建产物输出至 dist/haotian_astra_v1.1.zip
 ```
 
 ---
