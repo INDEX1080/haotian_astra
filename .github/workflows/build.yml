@@ -1,0 +1,82 @@
+name: Build & Update Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Target GitHub Release tag to update (leave empty to build artifact only)'
+        required: false
+        default: 'v1.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile ARM64 Android daemon & package module zip
+        run: |
+          set -euo pipefail
+          NDK_BIN="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME}}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$NDK_BIN/aarch64-linux-android34-clang"
+          STRIP="$NDK_BIN/llvm-strip"
+          VERSION="$(grep '^version=' module/module.prop | cut -d= -f2 | tr -d '\r')"
+          OUT_ZIP="dist/haotian_astra_${VERSION}.zip"
+
+          mkdir -p build dist
+          "$CC" -O2 -Wall -Wextra daemon/haotian_astra_d.c -o build/haotian_astra_d
+          "$STRIP" build/haotian_astra_d
+          file build/haotian_astra_d
+          readelf -l build/haotian_astra_d | grep -q '/system/bin/linker64'
+
+          python3 - "$PWD" "$PWD/build" "$PWD/$OUT_ZIP" <<'PY'
+          import os, sys, zipfile
+          root, build_dir, out_zip = sys.argv[1], sys.argv[2], sys.argv[3]
+          mod_dir = os.path.join(root, "module")
+          web_dir = os.path.join(root, "webroot")
+          exec_files = {
+              "META-INF/com/google/android/update-binary",
+              "bin/haotian_astra_d",
+              "astra.sh", "common.sh", "customize.sh",
+              "post-fs-data.sh", "service.sh", "uninstall.sh",
+          }
+          def add_file(zf, src, arcname):
+              with open(src, "rb") as f:
+                  data = f.read()
+              zi = zipfile.ZipInfo(arcname)
+              zi.compress_type = zipfile.ZIP_DEFLATED
+              mode = 0o755 if arcname in exec_files else 0o644
+              zi.external_attr = (0o100000 | mode) << 16
+              zf.writestr(zi, data)
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for dirpath, _, filenames in os.walk(mod_dir):
+                  for fn in sorted(filenames):
+                      full = os.path.join(dirpath, fn)
+                      rel = os.path.relpath(full, mod_dir).replace(os.sep, "/")
+                      add_file(zf, full, rel)
+              add_file(zf, os.path.join(build_dir, "haotian_astra_d"), "bin/haotian_astra_d")
+              for dirpath, _, filenames in os.walk(web_dir):
+                  for fn in sorted(filenames):
+                      full = os.path.join(dirpath, fn)
+                      rel = "webroot/" + os.path.relpath(full, web_dir).replace(os.sep, "/")
+                      add_file(zf, full, rel)
+              add_file(zf, os.path.join(root, "LICENSE"), "LICENSE")
+          print(f"Built: {out_zip} ({os.path.getsize(out_zip)} bytes)")
+          PY
+          echo "OUT_ZIP=$OUT_ZIP" >> "$GITHUB_ENV"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: haotian_astra-module
+          path: ${{ env.OUT_ZIP }}
+
+      - name: Update GitHub Release asset
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" "$OUT_ZIP" --clobber
