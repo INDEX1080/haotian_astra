@@ -13,6 +13,9 @@
 - **适配署名**: `GitHub:MoChara`
 - **上游参考**: `Astra_MaxRefresh_Pro 6.1`（GNU GPLv3，详见 [LICENSE](LICENSE)）
 
+> [!NOTE]
+> **维护状态提示**：如无底层修改或可解决的 Bug 出现，本仓库将不再进行更新，待作者能力上升后再继续修复现存顽固 Bug。
+
 ---
 
 ## 核心特性（相对原版 Astra 6.1 的 6 项深度适配）
