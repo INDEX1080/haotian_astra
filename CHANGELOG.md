@@ -1,3 +1,10 @@
+## v1.3
+
+- **背光下降即时锁屏侦测**：监听 `MI_DISP_EVENT_BRIGHTNESS_CLONE` 降亮即时查验 `mAwake=false`（节流 `400ms`，不开分应用规则亦生效），`t≈0.1s` 即启动 `3.0s` 倒计时，确保 Stage 1 稳定于 `LP1 (~6.2s)` 前 `>2.5s` 完成
+- **`LP1` 前 Stage 1 安全落点 `60Hz (6d 01, 31117=60)`**：在 `Power mode == On` 阶段完成 `144→132→120→60`（Stage 2 维持 `0` 指令进入 `poll(-1)` 深睡），彻底消除 HyperOS 在 `LP1` 内强插 `120→60`；解锁维持 `~186ms` 暗屏抢跑（配合 `haotian_display` `unified` 版全程 `1564.8M` 零换频 0 灰条）
+- **`+350ms` 独立 `mAwake` 复核与 `800ms` 轻唤快速回落**：暗屏抢跑后 `+350ms` 无条件核对 `mAwake`，若为锁屏通知／失败指纹轻唤则改用 `800ms` 提早于 `t≈1.15s` 回落 `60Hz`，彻底根治以 `144Hz` 撞进 `LP1`
+- **`3.5s` 高切低退场防抖（`OC_DOWNSHIFT_DEBOUNCE_MS`）+ `120ms` 降档沉降**：切入高刷应用与 WebUI 手动切档维持 0 延迟，从高刷应用退回低刷／桌面需稳定 `3.5s` 才降档，彻底避开横竖屏旋转与通知栏手势造成的 `165↔144` 乒乓抖动
+
 ## v1.2
 
 - **小窗／分屏主应用锁**：`query_window_state()` 单次解析 Display 0 的 `mFocusedApp`（含 task ID）、可见 Task 与首条 ActivityRecord；小窗（`freeform` / `pinned`）取焦自动锁定底层全屏主应用刷新率，双分屏锁定较高目标档位，彻底根治小窗与主应用异刷新率花屏

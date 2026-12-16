@@ -1,6 +1,6 @@
 # 极速高刷 Astra Pro · 小米 15 Pro (`haotian`) 适配版
 
-![Version](https://img.shields.io/badge/version-v1.2-blue)
+![Version](https://img.shields.io/badge/version-v1.3-blue)
 ![Device](https://img.shields.io/badge/device-Xiaomi%2015%20Pro%20(haotian)-orange)
 ![Root](https://img.shields.io/badge/root-KernelSU%20%7C%20Magisk%20%7C%20APatch-green)
 ![License](https://img.shields.io/badge/license-GPLv3-lightgrey)
@@ -9,7 +9,7 @@
 需配合已刷入的超频内核模块（推荐搭配 [haotian_display](https://github.com/INDEX1080/haotian_display)）或超频 DTBO 使用。
 
 - **模块 ID**: `haotian_astra`
-- **当前版本**: `v1.2` (`versionCode: 120`)
+- **当前版本**: `v1.3` (`versionCode: 130`)
 - **适配署名**: `GitHub:MoChara`
 - **上游参考**: `Astra_MaxRefresh_Pro 6.1`（GNU GPLv3，详见 [LICENSE](LICENSE)）
 
@@ -40,12 +40,12 @@
 ### 3. CSOT M9 闭环硬件安全阶梯升降频 & 两阶段 AOD/Doze 护栏
 - 实现于 [haotian_astra_d.c](daemon/haotian_astra_d.c)，通过 **闭环 `hw_vsync_info` 实测校验 + 主动推帧 (`SF 1004+1005`) 静默沉降**，解决静态阅读界面下 `msm_drm` `dyn_bit_clk_pending` 延迟提交导致 PLL 未切换至 `1414.6M/1286M` 就跳进 `60@auto` 花屏的底层问题。
 - **升频阶梯**：`120 (基准) → 132 → 144 → 165`（普通切档保留 `180/200ms` 静默沉降；**暗屏 `NOLP` 极速预爬升**合并单 Shell 推帧指令 `sf_call_31117_kick` 压至 `~25ms`，`MI_DISP_EVENT_POWER == 0` 抵达瞬间在暗屏指纹验证视窗内 `~117ms` 完成 `120 → 132 → 144Hz`，抢在桌面渲染与背光爬亮前切回目标高刷）。
-- **降频阶梯**：从高频段 `>132Hz`（`144/165Hz`）切往原生 `<=120Hz`（`120/90/60Hz`）时，严格经 `132Hz` 阶梯平滑沉降落回原生 `1286M`。
+- **降频阶梯 & 高切低退场防抖**：切入高刷应用与 WebUI 手动切档维持 **0 延迟即时生效**；从高刷超频应用退回低刷应用／桌面（如 `165→144`）需连续稳定 **`3.5s`**（`OC_DOWNSHIFT_DEBOUNCE_MS`）并补齐 `120ms` 降档沉降，避开横竖屏旋转与通知栏手势乒乓抖动；切往原生 `<=120Hz` 严格经 `132Hz` 阶梯平滑落回。
 - **跨分辨率切换**：强制先安全降至 `120Hz` 再经 `1035` 切换分辨率，随后逐级爬升。
 - **小窗 / 分屏主应用锁**：`query_window_state()` 单次解析 Display 0 的 `mFocusedApp`、可见 Task 与首条 ActivityRecord；小窗（`freeform` / `pinned`）取焦自动锁定底层全屏主应用刷新率，双分屏锁定较高目标档位，彻底根治小窗与主应用异刷新率花屏。
-- **全屏 AOD / Doze 两阶段护栏 + 零指令深睡（不改写锁屏上限）**：
-  - **阶段 1（Pre-Doze 全屏 AOD，`Power mode = On`）**：检测到 `mAwake=false` 后延后 **`3.0s`**（仍早于 `~6.2s` 触发的 `DSI_CMD_SET_LP1`）再阶梯降至原生 **`120Hz (1286M, 6d 00, 31117=120)`**（每级前检测唤醒，中途解锁立即中止）——1–3 秒短时熄屏解锁全程停在 `144Hz` 零降频、零花屏；长时锁屏在 `LP1` 前干净落回 `1286M`。
-  - **阶段 2（真实内核 `Doze / LP1 / Off`，`MI_DISP_EVENT_POWER > 0`）**：禁止向已进入 `LP1` 的面板强插 `31117=60`，维持阶段 1 原生 `120Hz (1286M)` 进入 `poll(-1)` 零指令零唤醒深睡（`0.00% CPU`）；深睡解锁 `DSI_CMD_SET_NOLP` 瞬间立即在暗屏视窗内 `~117ms` 预爬升回目标高刷，`350ms` 后异步核对前台应用规则与 `mAwake`。
+- **全屏 AOD / Doze 两阶段护栏 + 背光降亮即时锁屏侦测（不改写锁屏上限）**：
+  - **阶段 1（Pre-Doze 全屏 AOD，`Power mode = On`）**：监听 `MI_DISP_EVENT_BRIGHTNESS_CLONE` 降亮即时查验 `mAwake=false`（节流 `400ms`，不开分应用规则亦生效），`t≈0.1s` 即启动 **`3.0s`** 倒计时（短时 1–3 秒熄屏解锁全程留在 `144Hz`），长时锁屏在 `LP1 (~6.2s)` 前 `>2.5s` 完成安全落点 **`60Hz (6d 01, 31117=60)`**，彻底消除 HyperOS 在 `LP1` 内强插 `120→60`。
+  - **阶段 2（真实内核 `Doze / LP1 / Off`，`MI_DISP_EVENT_POWER > 0`）**：维持阶段 1 落点 **`0` 指令**进入 `poll(-1)` 零唤醒深睡（`0.00% CPU`）；深睡解锁 `DSI_CMD_SET_NOLP` 瞬间在暗屏视窗内 `~186ms` 抢跑爬回目标高刷（搭配 `haotian_display` `unified` 版全程 `1564.8M` 零换频 0 灰条），`+350ms` 无条件复核 `mAwake`（锁屏通知／失败指纹轻唤改用 `800ms` 快速回落 `60Hz`，彻底杜绝以 `144Hz` 撞进 `LP1`）。
 
 ### 4. 原生 C 零轮询内核事件引擎
 - 监听 `/dev/mi_display/disp_feature`（`POWER(0)` + `FPS(4)` + `BRIGHTNESS_CLONE(5)` + `FULLSCREEN_AOD(15)`，Pre-Doze 期间加设 `200ms` 兜底，正常亮屏桌面忽略亮度事件、零额外开销）与 `/data/adb/haotian_astra` 目录 `inotify`。
@@ -69,7 +69,7 @@
 ## 快速安装
 
 1. 确保设备已刷入超频内核模块（如 [haotian_display](https://github.com/INDEX1080/haotian_display/releases)）或超频 DTBO。
-2. 前往 [Releases](https://github.com/INDEX1080/haotian_astra/releases) 下载 `haotian_astra_v1.2.zip`。
+2. 前往 [Releases](https://github.com/INDEX1080/haotian_astra/releases) 下载 `haotian_astra_v1.3.zip`。
 3. 在 **KernelSU / Magisk / APatch** 管理器中刷入模块（刷入过程中支持通过音量键选择默认 LTPO 模式），重启生效。
 4. 在 KernelSU 管理器中点击模块 WebUI 即可进入 4 页可视化控制台（首页 / 档位 / 应用 / 设置）。
 
@@ -93,7 +93,7 @@ su -c 'sh /data/adb/modules/haotian_astra/astra.sh status'
 
 ```bash
 bash ./build.sh
-# 构建产物输出至 dist/haotian_astra_v1.2.zip
+# 构建产物输出至 dist/haotian_astra_v1.3.zip
 ```
 
 ---
