@@ -7,7 +7,7 @@ MODDIR="${0%/*}"
 
 DAEMON="$MODDIR/bin/haotian_astra_d"
 PROP_FILE="$MODDIR/module.prop"
-BASE_DESC="小米15 Pro (haotian / HyperOS 4) 专属阶梯超频切频引擎与 WebUI（零轮询事件驱动、SF 1035+31117 分档 LTPO、132/120 安全降频阶梯、单应用规则、240/300Hz 触控联动；需配合超频 KO 或 DTBO）"
+BASE_DESC="小米15 Pro (haotian / HyperOS 4) 专属阶梯超频切频引擎与 WebUI（零轮询事件驱动、SF 1035+31117 分档 LTPO、144/165/185Hz 动态阶梯、单应用规则、240/300Hz 触控联动、小米显示调试与底层超频调校联动；需配合超频 KO 或 DTBO）"
 
 mkdir -p "$DATA"
 chmod 0755 "$DATA"
@@ -63,6 +63,19 @@ if [ -x "$DAEMON" ]; then
   LTPO_SHOW="$(grep '^ltpo_mode=' "$CONF" 2>/dev/null | cut -d= -f2)"
   [ -n "$LTPO_SHOW" ] || LTPO_SHOW="compat"
   sed -i "s|^description=.*|description=${BASE_DESC} [运行中 · LTPO:${LTPO_SHOW}]|" "$PROP_FILE" 2>/dev/null || true
+fi
+
+# Auto-restore SurfaceFlinger native FPS overlay on boot if enabled
+if [ -f "$DEBUG_CONF" ]; then
+  FPS_BOOT="$(grep -m1 '^fps_overlay_boot=' "$DEBUG_CONF" 2>/dev/null | cut -d= -f2 | tr -d ' \r\n')"
+  if [ "$FPS_BOOT" = "1" ]; then
+    service call SurfaceFlinger 1034 i32 1 >/dev/null 2>&1 || true
+    awk 'BEGIN{f=0} /^fps_overlay=/{print "fps_overlay=1";f=1;next} {print} END{if(!f)print "fps_overlay=1"}' \
+      "$DEBUG_CONF" > "${DEBUG_CONF}.tmp" && mv -f "${DEBUG_CONF}.tmp" "$DEBUG_CONF"
+  else
+    awk 'BEGIN{f=0} /^fps_overlay=/{print "fps_overlay=0";f=1;next} {print} END{if(!f)print "fps_overlay=0"}' \
+      "$DEBUG_CONF" > "${DEBUG_CONF}.tmp" && mv -f "${DEBUG_CONF}.tmp" "$DEBUG_CONF"
+  fi
 fi
 
 exit 0

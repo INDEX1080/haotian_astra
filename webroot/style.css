@@ -168,10 +168,17 @@ body:not(.ready) .tk, body:not(.ready) .lb { opacity: 0; }
 .row { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 12px; min-height: 50px; padding: 0 16px; transition: background .2s; }
 .row + .row { border-top: 1px solid var(--edge); }
 .row > span:first-child { color: var(--dim); flex: none; }
-.row b { font-weight: 600; }
+.row > span.lbl { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 10px 0; }
+.row > span.lbl > span { color: var(--fg); font-size: 14px; font-weight: 500; line-height: 1.3; }
+.row > span.lbl > small { color: var(--faint); font-size: 11px; line-height: 1.35; }
+.row b { font-weight: 600; flex: none; }
 .row.link b::after { content: "›"; margin-left: 8px; color: var(--faint); }
 .row.danger span { color: var(--bad); }
 .row.press { background: var(--edge); }
+.panel.off .row:not(:first-child) { opacity: .42; pointer-events: none; }
+.badge-ok { color: var(--ok) !important; }
+.badge-warn { color: var(--oc) !important; }
+.badge-dim { color: var(--faint) !important; }
 .empty { padding: 22px 16px; text-align: center; color: var(--faint); font-size: 13px; }
 
 .log .row { min-height: 44px; font-size: 13px; }

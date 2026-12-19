@@ -18,16 +18,16 @@ case "$CUR_FPS" in
 esac
 
 if [ "$CUR_FPS" -gt 120 ]; then
+  if [ "$CUR_FPS" -gt 165 ]; then
+    service call SurfaceFlinger 31117 i32 165 >/dev/null 2>&1
+    sleep 0.1
+  fi
   if [ "$CUR_FPS" -gt 144 ]; then
     service call SurfaceFlinger 31117 i32 144 >/dev/null 2>&1
     sleep 0.12
   fi
-  if [ "$CUR_FPS" -gt 132 ]; then
-    service call SurfaceFlinger 31117 i32 132 >/dev/null 2>&1
-    sleep 0.25
-  fi
   service call SurfaceFlinger 31117 i32 120 >/dev/null 2>&1
-  sleep 0.2
+  sleep 0.18
 fi
 
 # Release HyperOS 31117 lock and SF 1035 debug override

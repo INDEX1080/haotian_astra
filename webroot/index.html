@@ -60,7 +60,7 @@
 
   <section class="page" data-page="rates">
     <header class="top"><h1>档位</h1></header>
-    <p class="lead">超频档位从 120Hz 原生基准逐级升降；从高频降回 ≤120Hz 时自动经 132Hz / 120Hz 硬件安全阶梯缓冲防花屏。点按档位标签可设为原生基准。</p>
+    <p class="lead">超频档位（144 / 165 / 185Hz）从 120Hz 原生基准平滑升降；降回 ≤120Hz 时经 120Hz 基准安全过渡。点按档位标签可设为原生基准。</p>
     <div id="ladders"></div>
   </section>
 
@@ -96,6 +96,48 @@
           <b data-v="300">300</b>
           <b data-v="stock">原生</b>
         </div>
+      </div>
+    </div>
+    <h2 class="sec">小米显示调试<small>即时生效</small></h2>
+    <div class="panel" id="panel-mi-dbg">
+      <div class="row">
+        <span class="lbl"><span>刷新率悬浮窗</span><small>SurfaceFlinger 原生帧率显示 (1034)</small></span>
+        <label class="sw"><input type="checkbox" id="sw-fps-ov" data-dbg="fps_overlay"><i></i></label>
+      </div>
+      <div class="row">
+        <span class="lbl"><span>开机自启悬浮窗</span><small>系统启动完成后自动恢复显示</small></span>
+        <label class="sw"><input type="checkbox" id="sw-fps-boot" data-dbg="fps_overlay_boot"><i></i></label>
+      </div>
+      <div class="row">
+        <span class="lbl"><span>硬件 VSync 同步</span><small>关闭可测试无 VSync 延迟（默认开启）</small></span>
+        <label class="sw"><input type="checkbox" id="sw-hw-vsync" data-dbg="hw_vsync" checked><i></i></label>
+      </div>
+    </div>
+    <h2 class="sec">HyperOS 与底层超频调校<small id="oc-dbg-hint">重启生效</small></h2>
+    <div class="panel" id="panel-oc-dbg">
+      <div class="row">
+        <span class="lbl"><span>底层调校状态</span><small id="st-oc-sub">检测中…</small></span>
+        <b id="st-oc-dbg">—</b>
+      </div>
+      <div class="row">
+        <span class="lbl"><span>HyperOS tp-idle 压制</span><small>非持久压制 5 项触摸空闲降频属性</small></span>
+        <label class="sw"><input type="checkbox" id="sw-tp-idle" data-dbg="mi_tp_idle_off" checked><i></i></label>
+      </div>
+      <div class="row">
+        <span class="lbl"><span>Porch 消隐缩放</span><small>按帧率比例缩放消隐，保持 ~99.7% VBI</small></span>
+        <label class="sw"><input type="checkbox" id="sw-porch" data-dbg="porch_scale" checked><i></i></label>
+      </div>
+      <div class="row">
+        <span class="lbl"><span>传输时间窗口缩放</span><small>7% 帧周期 / 350µs 最小 TE 翻转余量</small></span>
+        <label class="sw"><input type="checkbox" id="sw-tt" data-dbg="transfer_time_scale" checked><i></i></label>
+      </div>
+      <div class="row">
+        <span class="lbl"><span>重算最小 DSI 时钟</span><small>同步缩放 min_dsi_clk 并重算 dsi_tt</small></span>
+        <label class="sw"><input type="checkbox" id="sw-minclk" data-dbg="recalc_min_dsi_clk" checked><i></i></label>
+      </div>
+      <div class="row">
+        <span class="lbl"><span>原厂 D-PHY 时序缩放</span><small>等比缩放原厂 DT 14B 物理层时序表</small></span>
+        <label class="sw"><input type="checkbox" id="sw-phy" data-dbg="phy_timing_scale" checked><i></i></label>
       </div>
     </div>
     <h2 class="sec">显示</h2>

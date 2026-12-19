@@ -17,6 +17,13 @@ const S = {
   apps: null, appsLoading: null, iconV: 0,
   dispId: null, animating: false, dirty: false,
   lo: 60, hi: 180, baseFps: 120,
+  dbg: {
+    loaded: false, busy: false,
+    fpsOv: false, fpsBoot: false, hwVsync: true,
+    ocInst: false, ocDis: false, ocVer: '', koLoaded: false, needReboot: false,
+    tpIdle: true, porch: true, tt: true, minclk: true, phy: true,
+    liveTp: -1, livePorch: -1, liveTt: -1, liveMinclk: -1, livePhy: -1,
+  },
 };
 
 function exec(cmd, ms = 10000) {
@@ -159,7 +166,7 @@ const byId = id => S.rates.find(r => r.id === id) || null;
 const ltpoText = () => ({
   compat: '智能分档 (超频锁31117)',
   disable: '全局锁定 (禁用LTPO)',
-  hb: '仅高频锁 (144/165Hz)',
+  hb: '仅超频锁 (144/165/185Hz)',
   keep: '保留系统控制',
 })[S.ltpo] || S.ltpo;
 
@@ -758,6 +765,129 @@ function applyMotion(m) {
   $$('#seg-motion b').forEach(b => b.classList.toggle('on', b.dataset.v === m));
 }
 
+function applyDebugKv(text) {
+  const o = parseKv(text || '');
+  const d = S.dbg;
+  d.loaded = true;
+  d.fpsOv = o.FPS_OVERLAY === '1';
+  d.fpsBoot = o.FPS_OVERLAY_BOOT === '1';
+  d.hwVsync = o.HW_VSYNC !== '0';
+  d.ocInst = o.OC_INSTALLED === '1';
+  d.ocDis = o.OC_MOD_DISABLED === '1';
+  d.ocVer = o.OC_VERSION || '';
+  d.koLoaded = o.KO_LOADED === '1';
+  d.needReboot = o.NEED_REBOOT === '1';
+  d.tpIdle = o.CFG_TP_IDLE !== '0';
+  d.porch = o.CFG_PORCH !== '0';
+  d.tt = o.CFG_TT !== '0';
+  d.minclk = o.CFG_MINCLK !== '0';
+  d.phy = o.CFG_PHY !== '0';
+  d.liveTp = o.LIVE_TP_IDLE === '1' ? 1 : (o.LIVE_TP_IDLE === '0' ? 0 : -1);
+  d.livePorch = parseInt(o.LIVE_PORCH);
+  d.liveTt = parseInt(o.LIVE_TT);
+  d.liveMinclk = parseInt(o.LIVE_MINCLK);
+  d.livePhy = parseInt(o.LIVE_PHY);
+}
+
+function renderDebug() {
+  const d = S.dbg;
+  $('#sw-fps-ov').checked = d.fpsOv;
+  $('#sw-fps-boot').checked = d.fpsBoot;
+  $('#sw-hw-vsync').checked = d.hwVsync;
+  $('#sw-tp-idle').checked = d.tpIdle;
+  $('#sw-porch').checked = d.porch;
+  $('#sw-tt').checked = d.tt;
+  $('#sw-minclk').checked = d.minclk;
+  $('#sw-phy').checked = d.phy;
+
+  $$('[data-dbg]').forEach(el => { el.disabled = d.busy; });
+  $('#panel-oc-dbg').classList.toggle('off', d.loaded && !d.ocInst);
+
+  const st = $('#st-oc-dbg');
+  const sub = $('#st-oc-sub');
+  const hint = $('#oc-dbg-hint');
+  st.className = '';
+  hint.className = '';
+
+  if (!d.loaded) {
+    st.textContent = '—';
+    sub.textContent = '检测中…';
+    hint.textContent = '重启生效';
+    return;
+  }
+  if (!d.ocInst) {
+    st.textContent = '未安装';
+    st.className = 'badge-dim';
+    sub.textContent = '需配合 haotian_display_oc v1.8.2+';
+    hint.textContent = '未检测到超频模块';
+    hint.className = 'badge-dim';
+    return;
+  }
+  if (d.ocDis) {
+    st.textContent = '已禁用';
+    st.className = 'badge-warn';
+    sub.textContent = 'haotian_display_oc 当前处于禁用状态';
+    hint.textContent = '模块未启用';
+    hint.className = 'badge-warn';
+    return;
+  }
+  const ver = d.ocVer ? `${d.ocVer} ` : '';
+  if (!d.koLoaded) {
+    st.textContent = '待重启加载';
+    st.className = 'badge-warn';
+    sub.textContent = `${ver}配置已预适配，重启后生效`;
+    hint.textContent = '重启生效';
+    hint.className = 'badge-warn';
+    return;
+  }
+  const liveTag = `tp=${d.liveTp} p=${d.livePorch} t=${d.liveTt} m=${d.liveMinclk} y=${d.livePhy}`;
+  if (d.needReboot) {
+    st.textContent = '有变更 · 待重启';
+    st.className = 'badge-warn';
+    sub.textContent = `当前运行: ${liveTag}`;
+    hint.textContent = '重启后生效';
+    hint.className = 'badge-warn';
+  } else {
+    st.textContent = '已同步生效';
+    st.className = 'badge-ok';
+    sub.textContent = `${ver}运行中: ${liveTag}`;
+    hint.textContent = '与运行态一致';
+    hint.className = 'badge-ok';
+  }
+}
+
+async function loadDebug() {
+  const r = await exec(`sh ${q(`${MOD}/astra.sh`)} debug-get`, 10000);
+  if (r.errno === 0 && r.stdout.trim()) applyDebugKv(r.stdout);
+  renderDebug();
+}
+
+async function setDebug(key, val, el) {
+  if (S.dbg.busy) { el.checked = !val; return; }
+  S.dbg.busy = true;
+  renderDebug();
+  const r = await exec(`sh ${q(`${MOD}/astra.sh`)} debug-set ${q(key)} ${val ? 1 : 0}`, 15000);
+  S.dbg.busy = false;
+  if (r.errno !== 0) {
+    toast(`设置失败：${r.stderr.trim() || r.errno}`);
+    await loadDebug();
+    return;
+  }
+  applyDebugKv(r.stdout);
+  renderDebug();
+  const msgs = {
+    fps_overlay: val ? '已开启原生刷新率悬浮窗' : '已关闭原生刷新率悬浮窗',
+    fps_overlay_boot: val ? '已开启：开机自动恢复悬浮窗' : '已关闭：开机自启悬浮窗',
+    hw_vsync: val ? '已恢复硬件 VSync 同步' : '已关闭硬件 VSync 同步',
+    mi_tp_idle_off: val ? '已开启 HyperOS tp-idle 压制（重启生效）' : '已关闭 tp-idle 压制（重启恢复原厂）',
+  };
+  if (msgs[key]) {
+    toast(msgs[key]);
+  } else {
+    toast(S.dbg.needReboot ? '已保存并重新适配 KO，重启后生效' : '已与当前运行中的 KO 参数一致');
+  }
+}
+
 let page = 'home';
 function go(p) {
   if (p === page) return;
@@ -768,7 +898,10 @@ function go(p) {
   $('#tab-ind').style.transform = `translate3d(${i * 100}%, 0, 0)`;
   $$('.page').forEach(s => s.classList.toggle('on', s.dataset.page === p));
   $$('.dock').forEach(d => d.classList.toggle('on', d.dataset.for === p));
-  if (p === 'set') loadRecent();
+  if (p === 'set') {
+    loadRecent();
+    loadDebug();
+  }
 }
 
 function bind() {
@@ -801,6 +934,7 @@ function bind() {
     renderStatus();
     if (await saveSettings()) toast(`触控采样率已设为：${touchText()}`);
   });
+  $$('[data-dbg]').forEach(el => el.addEventListener('change', e => setDebug(el.dataset.dbg, e.target.checked, el)));
   $('#open-log').addEventListener('click', openLog);
   $('#seg-res').addEventListener('click', e => {
     const b = e.target.closest('b');
@@ -862,6 +996,7 @@ async function init() {
   setInterval(pollState, 1500);
   loadApps();
   loadRecent();
+  loadDebug();
 }
 
 document.addEventListener('DOMContentLoaded', init);

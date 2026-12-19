@@ -11,6 +11,9 @@ ORIG="$DATA/orig.conf"
 REV="$DATA/rev"
 LOG="$DATA/run.log"
 PIDFILE="$DATA/astra.pid"
+DEBUG_CONF="$DATA/debug.conf"
+OC_CTL="/data/adb/modules/haotian_display_oc/oc_ctl.sh"
+OC_MOD_DIR="/data/adb/modules/haotian_display_oc"
 
 # Scan clean {normal} display modes from HyperOS SurfaceFlinger.
 # Filters out HyperOS LTPO sub-modes (ddic_mode=1/2/5 idle/auto/test) and deduplicates by id.

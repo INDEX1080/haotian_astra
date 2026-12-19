@@ -67,7 +67,7 @@ if [ "$r" -eq 0 ]; then
 elif [ "$r" -eq 1 ]; then
   ui_print ""
   ui_print "  [音量+] 全局锁定禁用 LTPO (disable): 所有档位 31117 锁定不降频"
-  ui_print "  [音量-] 仅高频段锁定 (hb): 132Hz 及以下保留 LTPO, 144/165Hz 锁定"
+  ui_print "  [音量-] 仅超频锁定 (hb): <=120Hz 保留 LTPO, 144/165/185Hz 锁定"
   wait_vol_key 12
   r2=$?
   if [ "$r2" -eq 0 ]; then

@@ -505,12 +505,12 @@ static void restore_orig_settings(void) {
     g_last_peak_set = -1;
 }
 
-/* Keep BOTH system and HyperOS secure refresh keys <=120Hz (or 132Hz only for hb native-132).
+/* Keep BOTH system and HyperOS secure refresh keys <=120Hz.
  * HyperOS 4 DisplayModeDirector reads secure/miui_refresh_rate & secure/user_refresh_rate!
- * SF 31117 overrides DisplayManagerPolicy directly for 132/144/165Hz, so keeping these
- * settings <=120Hz guarantees MiSurfaceFlingerImpl::mUnsetFps NEVER snaps back to 144/165Hz. */
+ * SF 31117 overrides DisplayManagerPolicy directly for 144/165/185Hz, so keeping these
+ * settings <=120Hz guarantees MiSurfaceFlingerImpl::mUnsetFps NEVER snaps back to OC tiers. */
 static void set_system_peak_bounds(int peak_fps) {
-    if (peak_fps > 132) peak_fps = 120;
+    if (peak_fps > 120) peak_fps = 120;
     if (peak_fps < 60)  peak_fps = 60;
     if (peak_fps == g_last_peak_set) return;
     ensure_orig_saved();
@@ -696,6 +696,13 @@ static const rate_t *find_rate_res_fps(int w, int h, int fps) {
         }
     }
     return NULL;
+}
+
+static int has_fps_tier(int fps) {
+    for (int i = 0; i < g_nrates; i++) {
+        if (g_rates[i].fps == fps) return 1;
+    }
+    return 0;
 }
 
 static int find_rule_mode(const char *pkg) {
@@ -1208,8 +1215,7 @@ static int need_31117_lock(const rate_t *r) {
     if (!r) return 0;
     if (strcmp(g_conf.ltpo_mode, "keep") == 0) return 0;
     if (strcmp(g_conf.ltpo_mode, "disable") == 0) return 1;
-    if (strcmp(g_conf.ltpo_mode, "hb") == 0) return (r->fps > 132) ? 1 : 0;
-    /* compat: lock OC tiers (>120Hz or marked overclock), native tiers keep HyperOS LTPO */
+    /* compat / hb: lock OC tiers (>120Hz or marked overclock), native tiers keep HyperOS LTPO */
     return (r->is_oc || r->fps > 120) ? 1 : 0;
 }
 
@@ -1258,7 +1264,7 @@ static int build_step_sequence(const rate_t *cur, const rate_t *tgt, int force_w
     if (force_wake && (tgt->is_oc || tgt->fps > 120)) {
         /* If panel woke at <=120Hz (e.g. HyperOS dropped during AOD/doze), climb cleanly to target.
          * Skip redundant 120Hz rung if already locked at 120Hz normal so wake recovery finishes
-         * before the backlight ramp completes (~150-180ms total). */
+         * before the backlight ramp completes (~80-120ms total). */
         if (!cur || (!cur->is_oc && cur->fps <= 120)) {
             const rate_t *b = find_base_for_res(tgt->w, tgt->h);
             int already_120_normal = (cur && cur->fps == 120 && g_lock_fps == 120 &&
@@ -1289,13 +1295,6 @@ static int build_step_sequence(const rate_t *cur, const rate_t *tgt, int force_w
             int noc = collect_oc_seq(cur->w, cur->h, cur->ord, 0, oc, MAX_STEPS);
             for (int i = 0; i < noc; i++) push_step(steps, &n, oc[i]);
         }
-        /* Hardware guardrail: ensure 132Hz bridge if descending from >132Hz to <=120Hz */
-        const rate_t *r132 = find_rate_res_fps(cur->w, cur->h, 132);
-        if (cur->fps > 132) {
-            int has132 = 0;
-            for (int i = 0; i < n; i++) if (steps[i]->fps == 132) has132 = 1;
-            if (r132 && !has132) push_step(steps, &n, r132);
-        }
         const rate_t *cb = find_base_for_res(cur->w, cur->h);
         if (cb) push_step(steps, &n, cb);
     }
@@ -1317,8 +1316,8 @@ static int build_step_sequence(const rate_t *cur, const rate_t *tgt, int force_w
         }
         push_step(steps, &n, tgt);
     } else {
-        /* Target is native: if descending from >=132Hz to <120Hz, ensure 120Hz base precedes it */
-        if (cur && cur->fps >= 132 && tgt->fps < 120) {
+        /* Target is native: if descending from OC (>120Hz) to <120Hz, ensure 120Hz base precedes it */
+        if (cur && cur->fps > 120 && tgt->fps < 120) {
             const rate_t *tb = find_base_for_res(tgt->w, tgt->h);
             if (tb) push_step(steps, &n, tb);
         }
@@ -1340,18 +1339,18 @@ static void safe_release_to_system(void) {
 
     set_system_peak_bounds(120);
 
-    /* Safely descend from HB/OC (165->144->132->120) before releasing 31117 */
+    /* Safely descend from OC (185->165->144->120) before releasing 31117 */
     if (cur_fps > 120 || g_lock_fps > 120) {
-        if (cur_fps > 144 || g_lock_fps > 144) {
+        if ((cur_fps > 165 || g_lock_fps > 165) && has_fps_tier(165)) {
+            sf_call_31117(165);
+            wait_hw_fps_settle(165, 100, 20);
+        }
+        if ((cur_fps > 144 || g_lock_fps > 144) && has_fps_tier(144)) {
             sf_call_31117(144);
             wait_hw_fps_settle(144, 120, 20);
         }
-        if (cur_fps > 132 || g_lock_fps > 132) {
-            sf_call_31117(132);
-            wait_hw_fps_settle(132, 260, 40);
-        }
         sf_call_31117(120);
-        wait_hw_fps_settle(120, 200, 30);
+        wait_hw_fps_settle(120, 180, 30);
     }
     if (g_lock_fps != 0) {
         sf_call_31117(0);
@@ -1370,17 +1369,16 @@ static void safe_release_to_system(void) {
     write_state();
 }
 
-/* Two-stage Fullscreen AOD & Doze (LP1/LP2) protection (v6.1-haotian.16):
+/* Two-stage Fullscreen AOD & Doze (LP1/LP2) protection (v6.1-haotian.18):
  *   Stage 1 (fast_doze == 0, pre-Doze Fullscreen AOD while Power mode == On):
  *     - Triggered ~0.1s after lock via backlight-dimming + mAwake=false check, deferred 3.0s
- *       (800ms after a locked AOD pulse) so short lock/unlock stays on 144Hz while still finishing
- *       >2.5s BEFORE LP1 (~6.2s)!
+ *       (800ms after a locked AOD pulse) so short lock/unlock stays on target OC while still
+ *       finishing >2.5s BEFORE LP1 (~6.2s)!
  *     - Checks is_aod_sleep_active() before every rung; if user wakes/unlocks mid-descent, aborts
  *       immediately (returns 0) so the caller climbs straight back to target OC!
- *     - Steps HB(>1.5G) -> 132 -> 120 -> 60 cleanly while Power mode == On and locks 31117=60
- *       (6d 01): prevents HyperOS from forcibly injecting `power mode 3->3, fps 120->60` inside
- *       LP1 (observed on OFF->ON+LP1 in live dmesg) AND blocks HyperCeiler 165Hz snapback!
- *       Works seamlessly on BOTH fullspeed (1286M) and unified (1564.8M, zero clock drop!) KOs.
+ *     - Steps OC (185->165->144->120->60, dynamically skipping absent rungs) while Power
+ *       mode == On and locks 31117=60 (6d 01): prevents HyperOS from forcibly injecting
+ *       `power mode 3->3, fps 120->60` inside LP1 AND blocks Doze high-Hz snapback!
  *   Stage 2 (fast_doze == 1, real kernel Doze / Doze_Suspend / Off via MI_DISP_EVENT_POWER > 0):
  *     - NEVER injects SF 31117=60 (6d 01) inside an active LP1/LP2 Idle-Mode DDIC!
  *     - When Stage 1 already locked 60Hz or 120Hz (dyn_fps <= 120), Stage 2 is a pure zero-command
@@ -1407,10 +1405,19 @@ static int enter_aod_safe_mode(const char *reason, int fast_doze) {
     }
 
     int cur_fps = (dyn_fps > 0) ? dyn_fps : g_lock_fps;
-    int from_hb = (cur_fps > 132 || g_lock_fps > 132);
 
-    /* Safe stepped descent from HB (>1.5Gbps) -> 132 -> 120 */
-    if (cur_fps > 144 || g_lock_fps > 144) {
+    /* Safe stepped descent from OC (185 -> 165 -> 144 -> 120) */
+    if ((cur_fps > 165 || g_lock_fps > 165) && has_fps_tier(165)) {
+        if (!fast_doze && !is_aod_sleep_active()) return 0;
+        sf_call_31117(165);
+        if (fast_doze) {
+            sf_kick_frame();
+            usleep(60000);
+        } else {
+            wait_hw_fps_settle(165, 120, 20);
+        }
+    }
+    if ((cur_fps > 144 || g_lock_fps > 144) && has_fps_tier(144)) {
         if (!fast_doze && !is_aod_sleep_active()) return 0;
         sf_call_31117(144);
         if (fast_doze) {
@@ -1418,16 +1425,6 @@ static int enter_aod_safe_mode(const char *reason, int fast_doze) {
             usleep(60000);
         } else {
             wait_hw_fps_settle(144, 140, 20);
-        }
-    }
-    if (from_hb) {
-        if (!fast_doze && !is_aod_sleep_active()) return 0;
-        sf_call_31117(132);
-        if (fast_doze) {
-            sf_kick_frame();
-            usleep(100000);
-        } else {
-            wait_hw_fps_settle(132, 240, 30);
         }
     }
     if (cur_fps > 120 || g_lock_fps > 120) {
@@ -1660,14 +1657,12 @@ static void apply_target_mode(int target_id, int force_wake) {
                 }
                 /* Post-unlock guard using instantaneous dynamic_fps (never stale moving-average hw_vsync) */
                 int chk_fps = read_sysfs_int(&g_fd_dyn_fps, DYN_FPS_PATH);
-                if (chk_fps > 132 && s->fps <= 120) {
-                    sf_call_31117(132);
-                    wait_hw_fps_settle(132, 260, 40);
+                if (chk_fps > 120 && s->fps <= 120) {
                     sf_call_31117(120);
-                    wait_hw_fps_settle(120, 240, 40);
+                    wait_hw_fps_settle(120, 200, 30);
                     if (s->fps < 120) {
                         sf_call_31117(s->fps);
-                        wait_hw_fps_settle(s->fps, 180, 40);
+                        wait_hw_fps_settle(s->fps, 160, 30);
                     }
                     sf_call_31117(0);
                     sf_call_1035(-1);
@@ -1680,32 +1675,25 @@ static void apply_target_mode(int target_id, int force_wake) {
         }
 
         /* Settle between rungs:
-         * - Dark-NOLP wake pre-climb (fast_wake_up): frame was already kicked atomically by
-         *   sf_call_31117_kick() and haotian_disp_oc runs synchronous PLL-off PHY re-init, so
-         *   65ms at 132Hz locks 144Hz in ~117ms — BEFORE desktop renders or backlight ramps!
-         * - Normal active switching: full DPU Idle PC quiet settles (180..260ms). */
+         * - Dark-NOLP wake pre-climb (fast_wake_up): frame kicked atomically by sf_call_31117_kick()
+         *   so 60->120->144 finishes before desktop renders or backlight ramps.
+         * - Normal active switching: clean quiet settle separating DDIC divider & OC link changes. */
         if (!is_last && !res_changed) {
             const rate_t *next = steps[i + 1];
             if (fast_wake_up) {
-                if (s->fps == 132 && next->fps > 132) {
-                    usleep(65000);
-                } else if (s->fps == 120 && next->fps >= 132) {
+                if (s->fps == 120 && next->fps > 120) {
                     usleep(35000);
                 } else {
                     usleep(45000);
                 }
-            } else if (prev_fps > 132 && s->fps == 132 && next->fps <= 120) {
-                wait_hw_fps_settle(132, 260, 40); /* Critical HB(1564.8M) -> LB(1436.8M) settle */
-            } else if (prev_fps >= 132 && s->fps == 120 && next->fps < 120) {
-                wait_hw_fps_settle(120, 240, 40); /* Separate 1436.8M->1286M from 6d 00->6d 01 */
+            } else if (prev_fps > 120 && s->fps == 120 && next->fps < 120) {
+                wait_hw_fps_settle(120, 200, 30); /* Separate OC->1286M from 6d 00->6d 01 */
             } else if (prev_fps > s->fps) {
                 wait_hw_fps_settle(s->fps, 140, 20);
-            } else if (s->fps > prev_fps && s->fps == 132 && next->fps > 132) {
-                wait_hw_fps_settle(132, 200, 30); /* Separate 1286M->1436.8M from LB->HB 1564.8M */
-            } else if (s->fps > prev_fps && s->fps == 120 && next->fps >= 132) {
-                wait_hw_fps_settle(120, 180, 30); /* Separate 6d 01->6d 00 from 1286M->1436.8M */
+            } else if (s->fps > prev_fps && s->fps == 120 && next->fps > 120) {
+                wait_hw_fps_settle(120, 160, 30); /* Separate 6d 01->6d 00 from 1286M->OC */
             } else if (s->fps > prev_fps && s->fps <= 144) {
-                wait_hw_fps_settle(s->fps, 140, 20);
+                wait_hw_fps_settle(s->fps, 120, 20);
             } else {
                 wait_hw_fps_settle(s->fps, 100, 20);
             }

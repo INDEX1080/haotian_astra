@@ -22,8 +22,8 @@
 
 ### 1. HyperOS 4 `{normal}` 档位精确过滤
 - 小米 15 Pro 的 `dumpsys SurfaceFlinger` 每个分辨率暴露 11 个模式（含 `60@10idle` / `60@1idle` / `60@127test` / `120@30auto` 等 LTPO 子模式），原版扫描会重复抓取。
-- [common.sh](module/common.sh) 严格匹配 `^\s*\{id=..., hwcId=.*\{normal\}` 并按 `id` 去重，每次开机实时重新扫描当前 SurfaceFlinger 模式（避免超频 KO 未加载或恢复启动时残留旧档位 ID），干净提取双分辨率 12 档：
-  - `1440×3200` 与 `1080×2400` 各提供 **`60 / 90 / 120(基准) / 132(1级) / 144(2级) / 165(3级)`**。
+- [common.sh](module/common.sh) 严格匹配 `^\s*\{id=..., hwcId=.*\{normal\}` 并按 `id` 去重，每次开机实时重新扫描当前 SurfaceFlinger 模式（避免超频 KO 未加载或恢复启动时残留旧档位 ID），干净提取双分辨率全部 `{normal}` 档位：
+  - `1440×3200` 与 `1080×2400` 各提供 **`60 / 90 / 120(基准) / 144 / 165 / 185Hz`**（动态适配已安装的超频 KO/DTBO 模式表）。
 
 ### 2. HyperOS 4 `SF 1035 + SF 31117` 组合控频
 - 移除原版仅对 OPLUS 生效的 `persist.oplus.display.*`，改用 HyperOS 原生 `SurfaceFlinger 31117` 锁定超频档（防止 110ms 静态 LTPO 掉回 60Hz，同时保留高通 DPU Idle PC 省电），配合 `SurfaceFlinger 1035` 精确切换档位与分辨率。
@@ -39,8 +39,8 @@
 
 ### 3. CSOT M9 闭环硬件安全阶梯升降频 & 两阶段 AOD/Doze 护栏
 - 实现于 [haotian_astra_d.c](daemon/haotian_astra_d.c)，通过 **闭环 `hw_vsync_info` 实测校验 + 主动推帧 (`SF 1004+1005`) 静默沉降**，解决静态阅读界面下 `msm_drm` `dyn_bit_clk_pending` 延迟提交导致 PLL 未切换至 `1414.6M/1286M` 就跳进 `60@auto` 花屏的底层问题。
-- **升频阶梯**：`120 (基准) → 132 → 144 → 165`（普通切档保留 `180/200ms` 静默沉降；**暗屏 `NOLP` 极速预爬升**合并单 Shell 推帧指令 `sf_call_31117_kick` 压至 `~25ms`，`MI_DISP_EVENT_POWER == 0` 抵达瞬间在暗屏指纹验证视窗内 `~117ms` 完成 `120 → 132 → 144Hz`，抢在桌面渲染与背光爬亮前切回目标高刷）。
-- **降频阶梯 & 高切低退场防抖**：切入高刷应用与 WebUI 手动切档维持 **0 延迟即时生效**；从高刷超频应用退回低刷应用／桌面（如 `165→144`）需连续稳定 **`3.5s`**（`OC_DOWNSHIFT_DEBOUNCE_MS`）并补齐 `120ms` 降档沉降，避开横竖屏旋转与通知栏手势乒乓抖动；切往原生 `<=120Hz` 严格经 `132Hz` 阶梯平滑落回。
+- **升频阶梯**：`120 (基准) → 144 → 165 → 185`（移除冗余 `132Hz` 过渡桥并动态校验档位存在性 `has_fps_tier()`；**暗屏 `NOLP` 极速预爬升**合并单 Shell 推帧指令 `sf_call_31117_kick`，唤醒爬升耗时压缩至 `~80–120ms`，抢在桌面渲染与背光爬亮前切回目标高刷）。
+- **降频阶梯 & 高切低退场防抖**：切入高刷应用与 WebUI 手动切档维持 **0 延迟即时生效**；从高刷超频应用退回低刷应用／桌面（如 `185→165→144`）需连续稳定 **`3.5s`**（`OC_DOWNSHIFT_DEBOUNCE_MS`）并补齐 `120ms` 降档沉降，避开横竖屏旋转与通知栏手势乒乓抖动。
 - **跨分辨率切换**：强制先安全降至 `120Hz` 再经 `1035` 切换分辨率，随后逐级爬升。
 - **小窗 / 分屏主应用锁**：`query_window_state()` 单次解析 Display 0 的 `mFocusedApp`、可见 Task 与首条 ActivityRecord；小窗（`freeform` / `pinned`）取焦自动锁定底层全屏主应用刷新率，双分屏锁定较高目标档位，彻底根治小窗与主应用异刷新率花屏。
 - **全屏 AOD / Doze 两阶段护栏 + 背光降亮即时锁屏侦测（不改写锁屏上限）**：
@@ -61,8 +61,9 @@
 | `240` / `300` | 全局锁定 240Hz 或 300Hz |
 | `stock` | 跟随系统默认策略 |
 
-### 6. 与 `haotian_display_oc` 无缝共存
-- 与 [haotian_display](https://github.com/INDEX1080/haotian_display) 同时安装时，`haotian_astra_d` 启动后自动向 `haotian_ltpo_tierd` 发送 `SIGTERM` 平滑接管 `1035/31117` 与触控控制权，避免双守护进程冲突；卸载本模块不影响 `haotian_display_oc` 正常使用。
+### 6. 小米显示调试 & 与 `haotian_display_oc` 底层调校联动
+- **小米显示调试（即时生效）**：WebUI「设置」页与 `astra.sh debug-get/set` 支持一键开关刷新率悬浮窗（`SF 1034`）、开机自启悬浮窗与硬件 VSync 同步（`hwui.disable_vsync`）。
+- **底层超频调校联动（重启生效）**：与 [haotian_display](https://github.com/INDEX1080/haotian_display) 同时安装时，`haotian_astra_d` 启动后自动向 `haotian_ltpo_tierd` 发送 `SIGTERM` 平滑接管 `1035/31117` 与触控控制权；WebUI「设置」页直接联动 `oc_ctl.sh tuning-get/set` 可视化切换 `HyperOS tp-idle 压制`、`Porch 消隐缩放`、`传输时间窗口缩放`、`重算最小 DSI 时钟`、`原厂 D-PHY 时序缩放` 5 项底层开关并实时显示同步状态。
 
 ---
 
